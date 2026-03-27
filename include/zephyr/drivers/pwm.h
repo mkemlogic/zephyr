@@ -394,6 +394,23 @@ typedef void (*pwm_capture_callback_handler_t)(const struct device *dev,
 					       uint32_t pulse_cycles,
 					       int status, void *user_data);
 
+#if defined(CONFIG_PWM_PULSE_COUNT) || defined(__DOXYGEN__)
+/**
+ * @brief Callback function invoked when a finite PWM pulse train completes.
+ *
+ * @note This callback is invoked in interrupt context and must be ISR-safe.
+ *
+ * @param[in] dev PWM device instance.
+ * @param channel PWM channel.
+ * @param status Status for the PWM pulse train (0 if no error, negative errno
+ *               otherwise).
+ * @param user_data User data passed to pwm_set_cycles_count().
+ */
+typedef void (*pwm_finished_callback_handler_t)(const struct device *dev,
+						uint32_t channel,
+						int status, void *user_data);
+#endif /* CONFIG_PWM_PULSE_COUNT */
+
 /** @cond INTERNAL_HIDDEN */
 /**
  * @brief PWM driver API call to configure PWM pin period and pulse width.
@@ -409,6 +426,18 @@ typedef int (*pwm_set_cycles_t)(const struct device *dev, uint32_t channel,
  */
 typedef int (*pwm_get_cycles_per_sec_t)(const struct device *dev,
 					uint32_t channel, uint64_t *cycles);
+
+#ifdef CONFIG_PWM_PULSE_COUNT
+/**
+ * @brief PWM driver API call to generate a finite number of PWM pulses.
+ * @see pwm_set_cycles_count() for argument description.
+ */
+typedef int (*pwm_set_cycles_count_t)(const struct device *dev, uint32_t channel,
+				      uint32_t period_cycles, uint32_t pulse_cycles,
+				      pwm_flags_t flags, uint32_t count,
+				      pwm_finished_callback_handler_t cb,
+				      void *user_data);
+#endif /* CONFIG_PWM_PULSE_COUNT */
 
 #ifdef CONFIG_PWM_CAPTURE
 /**
@@ -438,6 +467,9 @@ typedef int (*pwm_disable_capture_t)(const struct device *dev,
 __subsystem struct pwm_driver_api {
 	pwm_set_cycles_t set_cycles;
 	pwm_get_cycles_per_sec_t get_cycles_per_sec;
+#ifdef CONFIG_PWM_PULSE_COUNT
+	pwm_set_cycles_count_t set_cycles_count;
+#endif /* CONFIG_PWM_PULSE_COUNT */
 #ifdef CONFIG_PWM_CAPTURE
 	pwm_configure_capture_t configure_capture;
 	pwm_enable_capture_t enable_capture;
@@ -560,6 +592,154 @@ static inline int pwm_set(const struct device *dev, uint32_t channel,
 	return pwm_set_cycles(dev, channel, (uint32_t)period_cycles,
 			      (uint32_t)pulse_cycles, flags);
 }
+
+#if defined(CONFIG_PWM_PULSE_COUNT) || defined(__DOXYGEN__)
+/**
+ * @brief Generate a finite number of PWM pulses on a single PWM output.
+ *
+ * The PWM signal is configured with the provided period and pulse width and is
+ * then stopped after @p count pulses have completed. The @p cb callback, when
+ * provided, is invoked once the pulse train finishes.
+ *
+ * Passing 0 as @p count or @p period will disable the PWM output and cancel an
+ * active pulse train without invoking the completion callback.
+ *
+ * @note This API function cannot be invoked from user space due to the use of a
+ * function callback.
+ *
+ * @param[in] dev PWM device instance.
+ * @param channel PWM channel.
+ * @param period Period (in clock cycles) set to the PWM. HW specific.
+ * @param pulse Pulse width (in clock cycles) set to the PWM. HW specific.
+ * @param flags Flags for pin configuration.
+ * @param count Number of pulses to generate before stopping.
+ * @param[in] cb Application callback handler function to be called when the
+ *               pulse train completes.
+ * @param[in] user_data User data to pass to the application callback handler
+ *                      function.
+ *
+ * @retval 0 If successful.
+ * @retval -EINVAL If invalid arguments were given.
+ * @retval -ENOSYS If finite pulse trains are not supported by the PWM driver.
+ * @retval -EBUSY If the PWM device is busy with another interrupt-driven PWM
+ *                operation.
+ * @retval -errno Negative errno code on failure.
+ */
+static inline int pwm_set_cycles_count(const struct device *dev, uint32_t channel,
+				       uint32_t period, uint32_t pulse,
+				       pwm_flags_t flags, uint32_t count,
+				       pwm_finished_callback_handler_t cb,
+				       void *user_data)
+{
+	const struct pwm_driver_api *api =
+		(const struct pwm_driver_api *)dev->api;
+
+	if (api->set_cycles_count == NULL) {
+		return -ENOSYS;
+	}
+
+	if ((count == 0U) || (period == 0U)) {
+		return api->set_cycles_count(dev, channel, 0U, 0U, flags, 0U, cb,
+						     user_data);
+	}
+
+	if ((pulse == 0U) || (pulse >= period)) {
+		return -EINVAL;
+	}
+
+	return api->set_cycles_count(dev, channel, period, pulse, flags, count, cb,
+					     user_data);
+}
+
+/**
+ * @brief Generate a finite number of PWM pulses in nanoseconds.
+ *
+ * @param[in] dev PWM device instance.
+ * @param channel PWM channel.
+ * @param period Period (in nanoseconds) set to the PWM.
+ * @param pulse Pulse width (in nanoseconds) set to the PWM.
+ * @param flags Flags for pin configuration (polarity).
+ * @param count Number of pulses to generate before stopping.
+ * @param[in] cb Application callback handler function to be called when the
+ *               pulse train completes.
+ * @param[in] user_data User data to pass to the application callback handler
+ *                      function.
+ *
+ * @retval 0 If successful.
+ * @retval -ENOTSUP If requested period or pulse cycles are not supported.
+ * @retval -errno Negative errno code on failure.
+ */
+static inline int pwm_set_count(const struct device *dev, uint32_t channel,
+				uint32_t period, uint32_t pulse,
+				pwm_flags_t flags, uint32_t count,
+				pwm_finished_callback_handler_t cb,
+				void *user_data)
+{
+	int err;
+	uint64_t pulse_cycles;
+	uint64_t period_cycles;
+	uint64_t cycles_per_sec;
+
+	if ((count == 0U) || (period == 0U)) {
+		return pwm_set_cycles_count(dev, channel, 0U, 0U, flags, 0U, cb,
+						    user_data);
+	}
+
+	err = pwm_get_cycles_per_sec(dev, channel, &cycles_per_sec);
+	if (err < 0) {
+		return err;
+	}
+
+	period_cycles = (period * cycles_per_sec) / NSEC_PER_SEC;
+	if (period_cycles > UINT32_MAX) {
+		return -ENOTSUP;
+	}
+
+	pulse_cycles = (pulse * cycles_per_sec) / NSEC_PER_SEC;
+	if (pulse_cycles > UINT32_MAX) {
+		return -ENOTSUP;
+	}
+
+	if ((period_cycles == 0U) || (pulse_cycles == 0U) ||
+	    (pulse_cycles >= period_cycles)) {
+		return -ENOTSUP;
+	}
+
+	return pwm_set_cycles_count(dev, channel, (uint32_t)period_cycles,
+				    (uint32_t)pulse_cycles, flags, count, cb,
+				    user_data);
+}
+
+/**
+ * @brief Generate a finite number of PWM pulses in nanoseconds from a struct
+ *        pwm_dt_spec.
+ *
+ * This is equivalent to:
+ *
+ *     pwm_set_count(spec->dev, spec->channel, period, pulse, spec->flags,
+ *                   count, cb, user_data)
+ *
+ * @param[in] spec PWM specification from devicetree.
+ * @param period Period (in nanoseconds) set to the PWM.
+ * @param pulse Pulse width (in nanoseconds) set to the PWM.
+ * @param count Number of pulses to generate before stopping.
+ * @param[in] cb Application callback handler function to be called when the
+ *               pulse train completes.
+ * @param[in] user_data User data to pass to the application callback handler
+ *                      function.
+ *
+ * @return A value from pwm_set_count().
+ */
+static inline int pwm_set_count_dt(const struct pwm_dt_spec *spec,
+				   uint32_t period, uint32_t pulse,
+				   uint32_t count,
+				   pwm_finished_callback_handler_t cb,
+				   void *user_data)
+{
+	return pwm_set_count(spec->dev, spec->channel, period, pulse, spec->flags,
+			     count, cb, user_data);
+}
+#endif /* CONFIG_PWM_PULSE_COUNT */
 
 /**
  * @brief Set the period and pulse width in nanoseconds from a struct
