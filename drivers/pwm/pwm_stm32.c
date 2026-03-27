@@ -80,6 +80,15 @@ struct pwm_stm32_data {
 	uint32_t tim_clk;
 	/* Reset controller device configuration */
 	const struct reset_dt_spec reset;
+#ifdef CONFIG_PWM_PULSE_COUNT
+	struct {
+		pwm_finished_callback_handler_t callback;
+		void *user_data;
+		uint32_t remaining_pulses;
+		uint8_t channel;
+		bool active;
+	} pulse_count;
+#endif /* CONFIG_PWM_PULSE_COUNT */
 #ifdef CONFIG_PWM_CAPTURE
 	struct pwm_stm32_capture_data capture;
 #endif /* CONFIG_PWM_CAPTURE */
@@ -92,8 +101,10 @@ struct pwm_stm32_config {
 	uint32_t countermode;
 	struct stm32_pclken pclken;
 	const struct pinctrl_dev_config *pcfg;
-#ifdef CONFIG_PWM_CAPTURE
+#if defined(CONFIG_PWM_CAPTURE) || defined(CONFIG_PWM_PULSE_COUNT)
 	void (*irq_config_func)(const struct device *dev);
+#endif /* CONFIG_PWM_CAPTURE || CONFIG_PWM_PULSE_COUNT */
+#ifdef CONFIG_PWM_CAPTURE
 	const bool four_channel_capture_support;
 #endif /* CONFIG_PWM_CAPTURE */
 };
@@ -181,6 +192,35 @@ static void __maybe_unused (*const clear_capture_interrupt[])(TIM_TypeDef *) = {
 	LL_TIM_ClearFlag_CC1, LL_TIM_ClearFlag_CC2,
 	LL_TIM_ClearFlag_CC3, LL_TIM_ClearFlag_CC4
 };
+
+static bool pwm_stm32_cc_irq_in_use(TIM_TypeDef *timer)
+{
+	return LL_TIM_IsEnabledIT_CC1(timer) || LL_TIM_IsEnabledIT_CC2(timer) ||
+	       LL_TIM_IsEnabledIT_CC3(timer) || LL_TIM_IsEnabledIT_CC4(timer);
+}
+
+#ifdef CONFIG_PWM_PULSE_COUNT
+static void pwm_stm32_stop_pulse_count(const struct device *dev)
+{
+	const struct pwm_stm32_config *cfg = dev->config;
+	struct pwm_stm32_data *data = dev->data;
+	uint8_t channel = data->pulse_count.channel;
+
+	if (!data->pulse_count.active) {
+		return;
+	}
+
+	disable_capture_interrupt[channel - 1U](cfg->timer);
+	clear_capture_interrupt[channel - 1U](cfg->timer);
+	LL_TIM_CC_DisableChannel(cfg->timer, ch2ll[channel - 1U]);
+
+	data->pulse_count.active = false;
+	data->pulse_count.channel = 0U;
+	data->pulse_count.remaining_pulses = 0U;
+	data->pulse_count.callback = NULL;
+	data->pulse_count.user_data = NULL;
+}
+#endif /* CONFIG_PWM_PULSE_COUNT */
 
 /**
  * Obtain LL polarity from PWM flags.
@@ -344,13 +384,21 @@ static int pwm_stm32_set_cycles(const struct device *dev, uint32_t channel,
 		return -ENOTSUP;
 	}
 
-#ifdef CONFIG_PWM_CAPTURE
-	if (LL_TIM_IsEnabledIT_CC1(cfg->timer) || LL_TIM_IsEnabledIT_CC2(cfg->timer) ||
-	    LL_TIM_IsEnabledIT_CC3(cfg->timer) || LL_TIM_IsEnabledIT_CC4(cfg->timer)) {
-		LOG_ERR("Cannot set PWM output, capture in progress");
+#if defined(CONFIG_PWM_CAPTURE) || defined(CONFIG_PWM_PULSE_COUNT)
+	if (pwm_stm32_cc_irq_in_use(cfg->timer)) {
+#ifdef CONFIG_PWM_PULSE_COUNT
+		struct pwm_stm32_data *data = dev->data;
+
+		if (data->pulse_count.active && (data->pulse_count.channel == channel) &&
+		    (period_cycles == 0U)) {
+			pwm_stm32_stop_pulse_count(dev);
+			return 0;
+		}
+#endif /* CONFIG_PWM_PULSE_COUNT */
+		LOG_ERR("Cannot set PWM output, interrupt-driven mode in progress");
 		return -EBUSY;
 	}
-#endif /* CONFIG_PWM_CAPTURE */
+#endif /* CONFIG_PWM_CAPTURE || CONFIG_PWM_PULSE_COUNT */
 
 	ll_channel = ch2ll[channel - 1u];
 
@@ -463,6 +511,64 @@ static int pwm_stm32_set_cycles(const struct device *dev, uint32_t channel,
 	return 0;
 }
 
+#ifdef CONFIG_PWM_PULSE_COUNT
+static int pwm_stm32_set_cycles_count(const struct device *dev, uint32_t channel,
+				      uint32_t period_cycles, uint32_t pulse_cycles,
+				      pwm_flags_t flags, uint32_t count,
+				      pwm_finished_callback_handler_t cb,
+				      void *user_data)
+{
+	const struct pwm_stm32_config *cfg = dev->config;
+	struct pwm_stm32_data *data = dev->data;
+	int ret;
+
+	if ((channel < 1U) || (channel > ARRAY_SIZE(enable_capture_interrupt))) {
+		LOG_ERR("Finite pulse trains only supported on channels 1 to 4");
+		return -ENOTSUP;
+	}
+
+	if ((flags & STM32_PWM_COMPLEMENTARY_MASK) == STM32_PWM_COMPLEMENTARY) {
+		LOG_ERR("Finite pulse trains do not support complementary outputs");
+		return -ENOTSUP;
+	}
+
+	if ((count == 0U) || (period_cycles == 0U)) {
+		if (data->pulse_count.active) {
+			if (data->pulse_count.channel != channel) {
+				LOG_ERR("Another finite pulse train is active");
+				return -EBUSY;
+			}
+
+			pwm_stm32_stop_pulse_count(dev);
+			return 0;
+		}
+
+		return pwm_stm32_set_cycles(dev, channel, 0U, 0U, flags);
+	}
+
+	if (pwm_stm32_cc_irq_in_use(cfg->timer)) {
+		LOG_ERR("PWM interrupt-driven mode already active");
+		return -EBUSY;
+	}
+
+	ret = pwm_stm32_set_cycles(dev, channel, period_cycles, pulse_cycles, flags);
+	if (ret < 0) {
+		return ret;
+	}
+
+	data->pulse_count.callback = cb;
+	data->pulse_count.user_data = user_data;
+	data->pulse_count.remaining_pulses = count;
+	data->pulse_count.channel = channel;
+	data->pulse_count.active = true;
+
+	clear_capture_interrupt[channel - 1U](cfg->timer);
+	enable_capture_interrupt[channel - 1U](cfg->timer);
+
+	return 0;
+}
+#endif /* CONFIG_PWM_PULSE_COUNT */
+
 #ifdef CONFIG_PWM_CAPTURE
 static int init_capture_channels(const struct device *dev, uint32_t channel,
 				pwm_flags_t flags)
@@ -531,8 +637,7 @@ static int pwm_stm32_configure_capture(const struct device *dev,
 		}
 	}
 
-	if (LL_TIM_IsEnabledIT_CC1(cfg->timer) || LL_TIM_IsEnabledIT_CC2(cfg->timer) ||
-	    LL_TIM_IsEnabledIT_CC3(cfg->timer) || LL_TIM_IsEnabledIT_CC4(cfg->timer)) {
+	if (pwm_stm32_cc_irq_in_use(cfg->timer)) {
 		LOG_ERR("PWM capture already in progress");
 		return -EBUSY;
 	}
@@ -600,8 +705,7 @@ static int pwm_stm32_enable_capture(const struct device *dev, uint32_t channel)
 		}
 	}
 
-	if (LL_TIM_IsEnabledIT_CC1(cfg->timer) || LL_TIM_IsEnabledIT_CC2(cfg->timer) ||
-	    LL_TIM_IsEnabledIT_CC3(cfg->timer) || LL_TIM_IsEnabledIT_CC4(cfg->timer)) {
+	if (pwm_stm32_cc_irq_in_use(cfg->timer)) {
 		LOG_ERR("PWM capture already active");
 		return -EBUSY;
 	}
@@ -657,10 +761,45 @@ static int pwm_stm32_disable_capture(const struct device *dev, uint32_t channel)
 	return 0;
 }
 
+#endif /* CONFIG_PWM_CAPTURE */
+
+#if defined(CONFIG_PWM_CAPTURE) || defined(CONFIG_PWM_PULSE_COUNT)
 static void pwm_stm32_isr(const struct device *dev)
 {
 	const struct pwm_stm32_config *cfg = dev->config;
 	struct pwm_stm32_data *data = dev->data;
+
+#ifdef CONFIG_PWM_PULSE_COUNT
+	if (data->pulse_count.active) {
+		pwm_finished_callback_handler_t cb = data->pulse_count.callback;
+		void *user_data = data->pulse_count.user_data;
+		uint8_t channel = data->pulse_count.channel;
+
+		if (!is_capture_active[channel - 1U](cfg->timer)) {
+			return;
+		}
+
+		clear_capture_interrupt[channel - 1U](cfg->timer);
+
+		if (data->pulse_count.remaining_pulses > 0U) {
+			data->pulse_count.remaining_pulses--;
+		}
+
+		if (data->pulse_count.remaining_pulses != 0U) {
+			return;
+		}
+
+		pwm_stm32_stop_pulse_count(dev);
+
+		if (cb != NULL) {
+			cb(dev, channel, 0, user_data);
+		}
+
+		return;
+	}
+#endif /* CONFIG_PWM_PULSE_COUNT */
+
+#ifdef CONFIG_PWM_CAPTURE
 	struct pwm_stm32_capture_data *cpt = &data->capture;
 	int status = 0;
 
@@ -757,9 +896,9 @@ static void pwm_stm32_isr(const struct device *dev)
 		cpt->callback(dev, cpt->channel, cpt->capture_period ? cpt->period : 0u,
 				cpt->capture_pulse ? cpt->pulse : 0u, status, cpt->user_data);
 	}
-}
-
 #endif /* CONFIG_PWM_CAPTURE */
+}
+#endif /* CONFIG_PWM_CAPTURE || CONFIG_PWM_PULSE_COUNT */
 
 static int pwm_stm32_get_cycles_per_sec(const struct device *dev,
 					uint32_t channel, uint64_t *cycles)
@@ -775,6 +914,9 @@ static int pwm_stm32_get_cycles_per_sec(const struct device *dev,
 static DEVICE_API(pwm, pwm_stm32_driver_api) = {
 	.set_cycles = pwm_stm32_set_cycles,
 	.get_cycles_per_sec = pwm_stm32_get_cycles_per_sec,
+#ifdef CONFIG_PWM_PULSE_COUNT
+	.set_cycles_count = pwm_stm32_set_cycles_count,
+#endif /* CONFIG_PWM_PULSE_COUNT */
 #ifdef CONFIG_PWM_CAPTURE
 	.configure_capture = pwm_stm32_configure_capture,
 	.enable_capture = pwm_stm32_enable_capture,
@@ -843,16 +985,16 @@ static int pwm_stm32_init(const struct device *dev)
 
 	LL_TIM_EnableCounter(cfg->timer);
 
-#ifdef CONFIG_PWM_CAPTURE
+#if defined(CONFIG_PWM_CAPTURE) || defined(CONFIG_PWM_PULSE_COUNT)
 	cfg->irq_config_func(dev);
-#endif /* CONFIG_PWM_CAPTURE */
+#endif /* CONFIG_PWM_CAPTURE || CONFIG_PWM_PULSE_COUNT */
 
 	return 0;
 }
 
 #define PWM(index) DT_INST_PARENT(index)
 
-#ifdef CONFIG_PWM_CAPTURE
+#if defined(CONFIG_PWM_CAPTURE) || defined(CONFIG_PWM_PULSE_COUNT)
 #define IRQ_CONNECT_AND_ENABLE_BY_NAME(index, name)				\
 {										\
 	IRQ_CONNECT(DT_IRQ_BY_NAME(PWM(index), name, irq),			\
@@ -877,13 +1019,22 @@ static void pwm_stm32_irq_config_func_##index(const struct device *dev)		\
 		(IRQ_CONNECT_AND_ENABLE_DEFAULT(index))				\
 	);									\
 }
-#define CAPTURE_INIT(index)                                                                        \
-	.irq_config_func = pwm_stm32_irq_config_func_##index,                                      \
-	.four_channel_capture_support = DT_INST_PROP(index, four_channel_capture_support)
 #else
 #define IRQ_CONFIG_FUNC(index)
-#define CAPTURE_INIT(index)
 #endif /* CONFIG_PWM_CAPTURE */
+
+#if defined(CONFIG_PWM_CAPTURE) || defined(CONFIG_PWM_PULSE_COUNT)
+#define PWM_IRQ_INIT(index) .irq_config_func = pwm_stm32_irq_config_func_##index,
+#else
+#define PWM_IRQ_INIT(index)
+#endif
+
+#ifdef CONFIG_PWM_CAPTURE
+#define PWM_CAPTURE_INIT(index) .four_channel_capture_support = DT_INST_PROP(index,	\
+						four_channel_capture_support)
+#else
+#define PWM_CAPTURE_INIT(index)
+#endif
 
 #define DT_INST_CLK(index, inst)                                               \
 	{                                                                      \
@@ -907,7 +1058,8 @@ static void pwm_stm32_irq_config_func_##index(const struct device *dev)		\
 		.countermode = DT_PROP(PWM(index), st_countermode),	       \
 		.pclken = DT_INST_CLK(index, timer),                           \
 		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(index),		       \
-		CAPTURE_INIT(index)					       \
+		PWM_IRQ_INIT(index)					       \
+		PWM_CAPTURE_INIT(index)				       \
 	};                                                                     \
 									       \
 	DEVICE_DT_INST_DEFINE(index, &pwm_stm32_init, NULL,                    \
